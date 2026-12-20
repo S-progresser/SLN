@@ -1,0 +1,11 @@
+import assert from 'node:assert/strict';
+import {info,InputError} from '../supabase/functions/sln-agro/validation.js';
+const valid={name:'Test Buyer',contact:'test@example.test',consent:'on'};
+const order=info('retail',{...valid,location:'Bengaluru',pincode:'560001',items:[{id:'powder',pack:'1 kg',qty:2,price:0}]});
+assert.equal(order.amount,27800);
+assert.throws(()=>info('retail',{...valid,location:'Bengaluru',pincode:'bad',items:[{id:'powder',pack:'1 kg',qty:2}]}),InputError);
+assert.ok(info('trade',{...valid,company:'Test Retailer',buyerType:'Wholesaler',product:'Jaggery powder',quantity:'500',packaging:'Bulk',frequency:'Monthly',location:'Hubballi'}));
+assert.ok(info('supplier',{...valid,category:'Sugarcane grower',location:'Karnataka',offering:'Cane',capacity:'100 tonnes'}));
+assert.ok(info('contact',{...valid,topic:'General',message:'Test query'}));
+assert.equal(info('purchase',{name:'Supplier',contact:'test@example.test',category:'Packaging',item:'Pouches',quantity:'1000',total:'15000'},true).amount,1500000);
+console.log('PASS: request validation, server-side retail prices, trade, supplier, contact and purchase records.');
