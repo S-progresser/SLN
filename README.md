@@ -34,3 +34,11 @@ A Vercel-ready version of the SLN Agro jaggery marketing, consumer order request
 
 ## Launch notes
 Product catalogue and prices are indicative, original photography is generated, orders are non-binding, and payments, tax invoicing and shipping are not integrated. This is a new data store; the original ChatGPT Site's data was not migrated. Before collecting real customer information, verify the deployed API, email sign-in, retention/deletion practices, rate limits, pricing, legal terms and food certifications. The admin inbox fetches up to 2,000 recent records. Use appropriate hosting and database plans for commercial use.
+
+## Customer accounts and transactional notifications
+
+All customer forms require a signed-in account; the Edge Function checks Supabase Auth on every submission. Customer usernames and passwords are handled by Supabase Auth using a dedicated internal account namespace. Contact information submitted on forms is not email-verified. Password recovery and public email verification are not yet configured; add a verified sending domain and a recovery flow before a full commercial launch. Regular customers cannot access the owner workspace.
+
+The enquiry is saved to the database before notifying the owner. The Supabase backend signs each short-lived notification with a P-256 private key stored in Supabase Vault; only service_role may read that signing key. The Vercel /api/mail-relay function verifies the signature, uses a fixed recipient, and sends through Resend with an encrypted production RESEND_API_KEY. No credentials are committed. Mail failures retain the enquiry; the owner workspace supports retrying failed notifications. The daily cap is 40 notification attempts to reduce abuse. When using the Resend test sender, delivery is restricted to the Resend account inbox, not customer email addresses.
+
+Production: https://sln-flax.vercel.app/. Tests: npm test and npm run build. The Vercel Hobby plan is for personal/noncommercial use; use a suitable commercial hosting plan before real commercial sales.

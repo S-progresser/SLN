@@ -1,1 +1,13 @@
-{"name":"sln-agro-jaggery","version":"1.0.0","private":true,"type":"module","scripts":{"test":"node scripts/test.mjs","build":"node scripts/check.mjs"},"engines":{"node":">=22"}}
+{
+  "name": "sln-agro-jaggery",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node scripts/test.mjs && node scripts/email-test.mjs && node scripts/auth-notification-test.mjs",
+    "build": "node scripts/check.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
