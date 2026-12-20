@@ -34,3 +34,12 @@ A Vercel-ready version of the SLN Agro jaggery marketing, consumer order request
 
 ## Launch notes
 Product catalogue and prices are indicative, original photography is generated, orders are non-binding, and payments, tax invoicing and shipping are not integrated. This is a new data store; the original ChatGPT Site's data was not migrated. Before collecting real customer information, verify the deployed API, email sign-in, retention/deletion practices, rate limits, pricing, legal terms and food certifications. The admin inbox fetches up to 2,000 recent records. Use appropriate hosting and database plans for commercial use.
+
+## Customer accounts and transactional notifications
+The upgraded site requires a verified-email account before any customer enquiry, quotation, supplier registration or order request. The server validates the Supabase user independently of the browser. A one-time code is sent through Brevo using native Supabase Auth-generated OTPs; this avoids the built-in SMTP recipient restriction and does not rely on redirect URLs. The owner's existing authentication fallback remains available when mail isn't configured, provided the Site URL is set appropriately.
+
+### Activate email service (required before enabling public sign-in)
+1. Set up a transactional email account with Brevo and verify a sender address/domain. Check current free-tier eligibility and sender rules. Do not choose a paid plan unless you intend to pay for it.
+2. Under Supabase > Edge Functions > Secrets, add `BREVO_API_KEY` (transactional API key), `SLN_EMAIL_SENDER` (verified sender email), and `SLN_NOTIFICATION_EMAIL` (owner's desired inbox). Never put credentials or owner inbox in source control, browser code, or chat. The Edge Function automatically uses these secrets. The function's provider acceptance is tracked in the database, not a guarantee of delivery. Existing enquiries are retained and may be retried by an authenticated owner via the workspace.
+3. Apply `supabase/notification-upgrade.sql` to the existing project's schema before deploying the upgraded function. The file is already included in the fresh-project schema.
+4. Verify via a real test customer login and enquiry, and check the personal inbox. No real enquiry form should be advertised as working until email configuration and login are verified.

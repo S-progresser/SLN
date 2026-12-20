@@ -1,5 +1,6 @@
 // The service key is injected by Supabase at runtime; never expose it to clients.
 import { statuses, InputError, info, safeID, s, readJSON } from './validation.js'
+import { emailConfig, emailAddress, sendEmail, enquiryMessage } from './email.js'
 const url = Deno.env.get('SUPABASE_URL')!
 function envKey(name:string,legacy:string) {
  try { const k=JSON.parse(Deno.env.get(name)||'{}').default;if(k)return k } catch {}
@@ -7,6 +8,7 @@ function envKey(name:string,legacy:string) {
 }
 const service = envKey('SUPABASE_SECRET_KEYS','SUPABASE_SERVICE_ROLE_KEY')
 const pub = envKey('SUPABASE_PUBLISHABLE_KEYS','SUPABASE_ANON_KEY')
+const mail=emailConfig((name:string)=>Deno.env.get(name))
 const originHeaders = {'access-control-allow-origin':'*','access-control-allow-headers':'authorization, apikey, content-type','access-control-allow-methods':'GET,POST,PATCH,OPTIONS','cache-control':'no-store','x-content-type-options':'nosniff'}
 const json=(data:unknown,status=200)=>Response.json(data,{status,headers:originHeaders})
 const fail=(message:string,status=400)=>json({error:message},status)
@@ -30,24 +32,56 @@ async function ownerEmail(email:string) {
  const rows=await rest('sln_owner?select=email_sha256&email_sha256=eq.'+hash)
  return rows.length===1
 }
-async function isAdmin(request:Request) {
+async function verifiedUser(request:Request) {
  const header=request.headers.get('authorization')||''
- if(!header.startsWith('Bearer ')||header.length>12000)return false
+ if(!header.startsWith('Bearer ')||header.length>12000)return null
  const r=await authRequest('user',undefined,header.slice(7))
- if(!r.ok)return false
+ if(!r.ok)return null
  const user=await r.json()
- return Boolean(user.email_confirmed_at && await ownerEmail(user.email||''))
+ return user.id && user.email_confirmed_at && !user.is_anonymous && emailAddress(user.email) ? {id:user.id,email:user.email.trim().toLowerCase()} : null
+}
+async function isAdmin(request:Request) {
+ const user=await verifiedUser(request)
+ return Boolean(user&&await ownerEmail(user.email))
+}
+async function consume(action:string,key:string,max:number,seconds=60) {
+ const bucket=await digest(action+':'+key)
+ const minute=Math.floor(Date.now()/(seconds*1000))
+ const count=await rest('rpc/sln_consume_rate_limit',{method:'POST',body:JSON.stringify({p_bucket:bucket,p_minute:minute})})
+ return Number(count)<=max
 }
 async function rate(request:Request,action:string,max:number) {
  const ip=(request.headers.get('cf-connecting-ip')||request.headers.get('x-forwarded-for')||'unknown').split(',')[0].trim()
- const key=await digest(action+':'+ip)
- const minute=Math.floor(Date.now()/60000)
- const count=await rest('rpc/sln_consume_rate_limit',{method:'POST',body:JSON.stringify({p_bucket:key,p_minute:minute})})
- return Number(count)<=max
+ return consume(action,ip,max)
 }
-async function createRecord(r:ReturnType<typeof info>){
+// Generate the native Supabase one-time code, then send through the configured provider.
+// The code and service key never reach the browser or application logs.
+async function sendLoginCode(email:string) {
+ if(!mail)return false
+ const key=Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')||service
+ const response=await fetch(url+'/auth/v1/admin/generate_link',{method:'POST',headers:{apikey:key,'content-type':'application/json',...(key.startsWith('eyJ')?{authorization:'Bearer '+key}:{})},body:JSON.stringify({type:'magiclink',email})})
+ if(!response.ok){console.error('Auth code generation failed',response.status);return false}
+ const generated=await response.json()
+ const code=generated.email_otp||generated.properties?.email_otp
+ if(typeof code!=='string'||!/^\d{6,10}$/.test(code)){console.error('Auth code response invalid');return false}
+ await sendEmail(mail,{to:email,subject:'SLN Agro — your sign-in code',textContent:'Your one-time SLN Agro sign-in code is '+code+'. Enter it only on the SLN Agro website. Do not share it. If you did not request this, ignore this email.'})
+ return true
+}
+async function sendNotification(id:string) {
+ const target='sln_requests?id=eq.'+id
+ if(!mail){await rest(target+'&notification_status=in.(pending,failed,not_configured)',{method:'PATCH',body:JSON.stringify({notification_status:'not_configured'})});return 'not_configured'}
+ // Claim exactly once at a time. A stale sending state can be reviewed manually.
+ const rows=await rest(target+'&kind=neq.purchase&notification_status=in.(pending,failed,not_configured)',{method:'PATCH',headers:{Prefer:'return=representation'},body:JSON.stringify({notification_status:'sending',notification_attempted_at:new Date().toISOString()})})
+ if(!rows.length)return 'already_processed'
+ try{
+  await sendEmail(mail,{to:mail.recipient,...enquiryMessage(rows[0])})
+ }catch(error){console.error('Enquiry notification failed',error instanceof Error?error.message:'provider failure');await rest(target,{method:'PATCH',body:JSON.stringify({notification_status:'failed'})});return 'failed'}
+ await rest(target,{method:'PATCH',body:JSON.stringify({notification_status:'sent',notified_at:new Date().toISOString()})})
+ return 'sent'
+}
+async function createRecord(r:ReturnType<typeof info>,user:{id:string,email:string}|null=null){
  const id=safeID(r.kind)
- await rest('sln_requests',{method:'POST',headers:{Prefer:'return=minimal'},body:JSON.stringify({id,kind:r.kind,name:r.name,contact:r.contact,company:r.company,details:r.details,amount:r.amount})})
+ await rest('sln_requests',{method:'POST',headers:{Prefer:'return=minimal'},body:JSON.stringify({id,kind:r.kind,name:r.name,contact:r.contact,company:r.company,details:r.details,amount:r.amount,customer_id:user?.id||null,verified_email:user?.email||null,notification_status:r.kind==='purchase'?'not_applicable':'pending'})})
  return id
 }
 Deno.serve(async request=>{
@@ -58,10 +92,41 @@ Deno.serve(async request=>{
   if(path.endsWith('/health') && method==='GET')return json({ok:true,service:'sln-agro'})
   if(!service||!pub)return fail('Backend is not configured.',503)
   if(path==='/api/requests'&&method==='POST'){
-   if(!await rate(request,'request',12)) return fail('Too many requests. Please wait a minute.',429)
+   const user=await verifiedUser(request)
+   if(!user)return fail('Sign in with a verified email before submitting an enquiry.',401)
+   if(!await rate(request,'request',12)||!await consume('request-user',user.id,10,3600)) return fail('Too many requests. Please wait a minute.',429)
    const data=await readJSON(request)
    if(!['retail','trade','supplier','contact'].includes(data.kind))return fail('Unsupported enquiry type.')
-   return json({id:await createRecord(info(data.kind,data))},201)
+   const id=await createRecord(info(data.kind,data),user)
+   // The enquiry is saved first, even when the mail provider is unavailable.
+   let notification='pending';try{notification=await sendNotification(id)}catch{console.error('Unable to update notification status')}
+   return json({id,notification},201)
+  }
+  if(path==='/api/customer/session'&&method==='GET'){
+   const user=await verifiedUser(request);return user?json({email:user.email}):fail('Please sign in.',401)
+  }
+  if(path==='/api/customer/login-code'&&method==='POST'){
+   if(!mail)return fail('Email sign-in is temporarily unavailable. Please try again later.',503)
+   const data=await readJSON(request),email=s(data,'email',true,254).trim().toLowerCase()
+   if(!emailAddress(email))return fail('Enter a valid email address.')
+   if(!await rate(request,'customer-login',3)||!await consume('email-login',email,1)||!await consume('email-login-hour',email,4,3600)||!await consume('login-global','all',80,86400))return fail('Please wait before requesting another code.',429)
+   try{if(!await sendLoginCode(email))return fail('Could not send the sign-in code. Try again later.',503)}catch{console.error('Unable to deliver sign-in code');return fail('Could not send the sign-in code. Try again later.',503)}
+   return json({ok:true,message:'Check your inbox for your one-time sign-in code.'})
+  }
+  if(path==='/api/customer/verify-code'&&method==='POST'){
+   const data=await readJSON(request),email=s(data,'email',true,254).trim().toLowerCase(),code=s(data,'code',true,10)
+   if(!emailAddress(email)||!/^\d{6,10}$/.test(code))return fail('Enter a valid email and code.',400)
+   if(!await rate(request,'customer-verify',6)||!await consume('verify-email',email,8,600))return fail('Please wait before trying again.',429)
+   const res=await authRequest('verify',{type:'email',email,token:code})
+   if(!res.ok)return fail('Invalid or expired code. Request another code if needed.',401)
+   const session=await res.json()
+   if(!session.access_token||!session.user?.email_confirmed_at)return fail('Email verification failed.',401)
+   return json({access_token:session.access_token,email:session.user.email})
+  }
+  if(path==='/api/customer/logout'&&method==='POST'){
+   const token=request.headers.get('authorization')||''
+   if(token.startsWith('Bearer '))await authRequest('logout',{scope:'local'},token.slice(7))
+   return json({ok:true})
   }
   if(path==='/api/admin/login-link'&&method==='POST'){
    if(!await rate(request,'login',3))return fail('Please wait before trying again.',429)
@@ -69,8 +134,7 @@ Deno.serve(async request=>{
    // The Supabase Auth Site URL is configured by the owner after Vercel import.
    // Do not allow arbitrary client-controlled redirects.
    if(await ownerEmail(email)){
-    const res=await authRequest('otp',{email,create_user:true})
-    if(!res.ok) return fail('Could not send the sign-in email. Check the Supabase email settings or wait before retrying.',429)
+    if(mail){if(!await consume('owner-email-login',email,1))return fail('Please wait before requesting another code.',429);try{if(!await sendLoginCode(email))return fail('Unable to send sign-in code.',503)}catch{return fail('Unable to send sign-in code.',503)}}else{const res=await authRequest('otp',{email,create_user:true});if(!res.ok)return fail('Could not send the sign-in email. Check the Supabase email settings or wait before retrying.',429)}
    }
    return json({ok:true,message:'If this is the registered owner email, a sign-in message will be sent.'})
   }
@@ -93,6 +157,8 @@ Deno.serve(async request=>{
     const data=await readJSON(request)
     return json({id:await createRecord(info('purchase',data,true))},201)
    }
+   const resend=path.match(/^\/api\/admin\/requests\/([A-Z]{2,3}-[A-F0-9]{8})\/notify$/)
+   if(resend&&method==='POST'){if(!await rate(request,'resend',5))return fail('Please wait before retrying.',429);return json({notification:await sendNotification(resend[1])})}
    const match=path.match(/^\/api\/admin\/requests\/([A-Z]{2,3}-[A-F0-9]{8})$/)
    if(match&&method==='PATCH'){
     const data=await readJSON(request),status=s(data,'status',true,40),notes=s(data,'notes',false,2000)
