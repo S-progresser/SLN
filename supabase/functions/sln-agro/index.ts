@@ -106,10 +106,10 @@ Deno.serve(async request=>{
    const user=await verifiedUser(request);return user?json({email:user.email}):fail('Please sign in.',401)
   }
   if(path==='/api/customer/login-code'&&method==='POST'){
-   if(!mail)return fail('Email sign-in is temporarily unavailable. Please try again later.',503)
+   if(!mail?.publicOtp)return fail('Customer email verification is not configured yet. Please try again later.',503)
    const data=await readJSON(request),email=s(data,'email',true,254).trim().toLowerCase()
    if(!emailAddress(email))return fail('Enter a valid email address.')
-   if(!await rate(request,'customer-login',3)||!await consume('email-login',email,1)||!await consume('email-login-hour',email,4,3600)||!await consume('login-global','all',80,86400))return fail('Please wait before requesting another code.',429)
+   if(!await rate(request,'customer-login',3)||!await consume('email-login',email,1)||!await consume('email-login-hour',email,4,3600)||!await consume('login-global','all',40,86400))return fail('Please wait before requesting another code.',429)
    try{if(!await sendLoginCode(email))return fail('Could not send the sign-in code. Try again later.',503)}catch{console.error('Unable to deliver sign-in code');return fail('Could not send the sign-in code. Try again later.',503)}
    return json({ok:true,message:'Check your inbox for your one-time sign-in code.'})
   }
@@ -134,7 +134,7 @@ Deno.serve(async request=>{
    // The Supabase Auth Site URL is configured by the owner after Vercel import.
    // Do not allow arbitrary client-controlled redirects.
    if(await ownerEmail(email)){
-    if(mail){if(!await consume('owner-email-login',email,1))return fail('Please wait before requesting another code.',429);try{if(!await sendLoginCode(email))return fail('Unable to send sign-in code.',503)}catch{return fail('Unable to send sign-in code.',503)}}else{const res=await authRequest('otp',{email,create_user:true});if(!res.ok)return fail('Could not send the sign-in email. Check the Supabase email settings or wait before retrying.',429)}
+    if(mail&&(mail.publicOtp||mail.recipient===email)){if(!await consume('owner-email-login',email,1))return fail('Please wait before requesting another code.',429);try{if(!await sendLoginCode(email))return fail('Unable to send sign-in code.',503)}catch{return fail('Unable to send sign-in code.',503)}}else{const res=await authRequest('otp',{email,create_user:true});if(!res.ok)return fail('Could not send the sign-in email. Check the Supabase email settings or wait before retrying.',429)}
    }
    return json({ok:true,message:'If this is the registered owner email, a sign-in message will be sent.'})
   }
